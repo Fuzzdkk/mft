@@ -12,7 +12,7 @@ pub mod x90;
 use crate::err::Result;
 use crate::impl_serialize_for_bitflags;
 
-use std::io::{Cursor, Read, Seek};
+use std::io::{Cursor, Read, Seek, SeekFrom};
 
 use bitflags::bitflags;
 
@@ -50,6 +50,12 @@ impl MftAttributeContent {
         header: &MftAttributeHeader,
         resident: &ResidentHeader,
     ) -> Result<Self> {
+        // The header parser leaves the stream wherever it finished reading the
+        // attribute name, which is not where the value lives. The resident header
+        // tells us the value's offset relative to the attribute record start.
+        stream.seek(SeekFrom::Start(
+            header.start_offset + u64::from(resident.data_offset),
+        ))?;
         match header.type_code {
             MftAttributeType::StandardInformation => Ok(MftAttributeContent::AttrX10(
                 StandardInfoAttr::from_reader(stream)?,
@@ -248,3 +254,53 @@ bitflags! {
 }
 
 impl_serialize_for_bitflags! {AttributeDataFlags}
+
+#[cfg(test)]
+mod tests {
+    use super::{MftAttributeContent, MftAttributeType};
+    use crate::attribute::header::{MftAttributeHeader, ResidentialHeader};
+    use std::io::Cursor;
+
+    /// Regression for issue #211. A resident DATA attribute carrying a name
+    /// (an alternate data stream like SmartScreen) was being read from the
+    /// position the name parser left the cursor at, two bytes before the real
+    /// value start, so the payload picked up two leading pad bytes and lost
+    /// the same number of bytes off the end.
+    #[test]
+    fn resident_named_data_reads_from_data_offset() {
+        // Hand-built single resident DATA attribute mirroring a real
+        // SmartScreen ADS: name "SmartScreen" (11 UTF-16 chars, 22 bytes) at
+        // offset 24, value "Anaheim" (7 bytes) at offset 48 after a 2-byte
+        // alignment pad, record_length 64.
+        let mut buf = vec![0u8; 64];
+        buf[0..4].copy_from_slice(&0x80u32.to_le_bytes()); // type_code = DATA
+        buf[4..8].copy_from_slice(&64u32.to_le_bytes()); // record_length
+        buf[8] = 0; // form_code = resident
+        buf[9] = 11; // name_size
+        buf[10..12].copy_from_slice(&24u16.to_le_bytes()); // name_offset
+        buf[14..16].copy_from_slice(&1u16.to_le_bytes()); // instance
+        buf[16..20].copy_from_slice(&7u32.to_le_bytes()); // data_size
+        buf[20..22].copy_from_slice(&48u16.to_le_bytes()); // data_offset
+        for (i, ch) in "SmartScreen".encode_utf16().enumerate() {
+            let off = 24 + i * 2;
+            buf[off..off + 2].copy_from_slice(&ch.to_le_bytes());
+        }
+        buf[48..55].copy_from_slice(b"Anaheim");
+
+        let mut cursor = Cursor::new(&buf);
+        let header = MftAttributeHeader::from_stream(&mut cursor)
+            .expect("header parse")
+            .expect("not the end-of-attributes marker");
+        assert_eq!(header.type_code, MftAttributeType::DATA);
+        assert_eq!(header.name, "SmartScreen");
+
+        let resident = match &header.residential_header {
+            ResidentialHeader::Resident(r) => r,
+            _ => panic!("expected resident header"),
+        };
+        let content = MftAttributeContent::from_stream_resident(&mut cursor, &header, resident)
+            .expect("content parse");
+        let data = content.into_data().expect("DATA attr").data().to_vec();
+        assert_eq!(data, b"Anaheim");
+    }
+}
